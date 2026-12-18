@@ -1,7 +1,13 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
-const supabaseUrl =
-  import.meta.env["VITE_SUPABASE_URL"] || "https://iqhskbtavksjxrvyyriz.supabase.co";
+const rawSupabaseUrl =
+  import.meta.env["VITE_SUPABASE_URL"] ||
+  "https://nebmbqpndwqanngonvvx.supabase.co";
+
+// Remove accidental API paths from the project URL.
+const supabaseUrl = rawSupabaseUrl
+  .replace(/\/rest\/v1\/?$/i, "")
+  .replace(/\/+$/, "");
 
 // Supports modern publishable key (sb_publishable_...) with backward compatibility for legacy anon key
 const supabasePublishableKey =
