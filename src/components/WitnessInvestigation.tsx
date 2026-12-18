@@ -32,6 +32,10 @@ import {
   CONFERENCE_EXPLAINED_CONTRADICTIONS,
   CONFERENCE_NEXT_INQUIRIES,
 } from "../lib/stage4-witnesses";
+import { submitStageServerFn } from "../api/submissions";
+import { getSupabaseClient } from "../lib/supabase-client";
+import { notifyLeaderboardUpdate } from "./LeaderboardView";
+import { LOCAL_UNSAVED_MESSAGE } from "../lib/persistence-status";
 
 type WitnessTab = "transcripts" | "casewall" | "credibility" | "conference";
 
@@ -74,16 +78,33 @@ const COMMON_EVIDENCE_CHIPS = [
   "ART-SAN-314",
 ];
 
+export interface WitnessInvestigationProps {
+  done: boolean;
+  onComplete: () => void;
+  authToken?: string;
+  onProgressUpdate?: (completedStages: number[]) => void;
+  onLeaderboardUpdate?: () => void;
+}
+
 export function WitnessInvestigation({
   done,
   onComplete,
-}: {
-  done: boolean;
-  onComplete: () => void;
-}) {
+  authToken,
+  onProgressUpdate,
+  onLeaderboardUpdate,
+}: WitnessInvestigationProps) {
   // Navigation
   const [activeTab, setActiveTab] = useState<WitnessTab>("transcripts");
   const [selectedWitnessId, setSelectedWitnessId] = useState<string>("WIT-MV");
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState("");
+  const [serverResult, setServerResult] = useState<{
+    score: number;
+    passed: boolean;
+    remarks: string;
+    persistedToSupabase: boolean;
+    persistenceMessage: string;
+  } | null>(null);
 
   // Transcripts & Follow-up flags
   const [flaggedStatementIds, setFlaggedStatementIds] = useState<string[]>([]);
@@ -291,6 +312,71 @@ export function WitnessInvestigation({
     setFollowupRationale("");
     setSelectedInquiry("");
     setSubmitted(false);
+    setServerResult(null);
+    setSubmitError("");
+  };
+
+  const handleSubmit = async () => {
+    if (!isConferenceReady || submitting) return;
+
+    setSubmitting(true);
+    setSubmitError("");
+    setServerResult(null);
+
+    try {
+      const supabase = getSupabaseClient();
+      let activeToken = authToken;
+      if (!activeToken && supabase) {
+        const { data: sessionData } = await supabase.auth.getSession();
+        activeToken = sessionData.session?.access_token;
+      }
+
+      const result = await submitStageServerFn({
+        data: {
+          stageId: 4,
+          payload: {
+            claimEvaluations,
+            accountPreference: selectedAccount,
+            conferenceUnresolvedId: selectedUnresolved,
+            conferenceExplainedId: selectedExplained,
+            conferenceNextInquiryId: selectedInquiry,
+          },
+          authToken: activeToken,
+        },
+      });
+
+      setServerResult({
+        score: result.score,
+        passed: result.passed,
+        remarks: result.remarks,
+        persistedToSupabase: result.persistedToSupabase,
+        persistenceMessage: result.persistenceMessage,
+      });
+      setSubmitted(true);
+
+      if (result.passed && result.completedStages && onProgressUpdate) {
+        onProgressUpdate(result.completedStages);
+      }
+
+      if (result.persistedToSupabase) {
+        onLeaderboardUpdate?.();
+        notifyLeaderboardUpdate();
+      }
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error ? err.message : "Stage 4 submission failed. Please try again.",
+      );
+      setServerResult({
+        score: evaluation.totalScore,
+        passed: evaluation.totalScore >= 50,
+        remarks: "Local offline check completed (Server submission error).",
+        persistedToSupabase: false,
+        persistenceMessage: LOCAL_UNSAVED_MESSAGE,
+      });
+      setSubmitted(true);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -1153,7 +1239,9 @@ export function WitnessInvestigation({
                   <span className="font-mono text-[10px] font-bold uppercase text-violet-400">
                     Lead Forensic Investigator Remarks:{" "}
                   </span>
-                  {evaluation.isOptimalAccount ? (
+                  {serverResult?.remarks ? (
+                    <span className="text-zinc-300">{serverResult.remarks}</span>
+                  ) : evaluation.isOptimalAccount ? (
                     <span className="text-zinc-300">
                       Superb witness interrogation analysis. You correctly separated Jonah Pike's
                       honest analytical mistake regarding proxy telemetry from actual case evidence,
@@ -1169,26 +1257,46 @@ export function WitnessInvestigation({
                     </span>
                   )}
                 </div>
+
+                {/* Supabase Persistence Status */}
+                <div className="mt-3 border-t border-zinc-800 pt-3 text-xs text-muted-foreground">
+                  Supabase Database:{" "}
+                  <span
+                    className={`font-mono ${
+                      serverResult?.persistedToSupabase
+                        ? "font-semibold text-emerald-400"
+                        : "text-warning"
+                    }`}
+                  >
+                    {serverResult?.persistenceMessage || LOCAL_UNSAVED_MESSAGE}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {submitError && (
+              <div className="mt-4 border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+                Submission error: {submitError}
               </div>
             )}
 
             {/* Action Bar */}
             <div className="mt-5 flex flex-wrap gap-3 border-t border-zinc-800 pt-4">
               <button
-                onClick={() => {
-                  setSubmitted(false);
-                  if (isConferenceReady) setSubmitted(true);
-                }}
-                disabled={!isConferenceReady}
+                onClick={handleSubmit}
+                disabled={!isConferenceReady || submitting}
                 className="flex items-center gap-2 bg-violet-600 px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider text-white transition-colors hover:bg-violet-500 disabled:opacity-40"
               >
                 <Send className="h-4 w-4" />
-                CONVENE CASE CONFERENCE & RECORD FINDINGS
+                {submitting
+                  ? "VALIDATING ON SERVER..."
+                  : "CONVENE CASE CONFERENCE & RECORD FINDINGS"}
               </button>
 
               <button
                 onClick={resetAll}
-                className="flex items-center gap-2 border border-zinc-700 px-4 py-2.5 font-mono text-xs tracking-wider text-muted-foreground hover:border-zinc-500"
+                disabled={submitting}
+                className="flex items-center gap-2 border border-zinc-700 px-4 py-2.5 font-mono text-xs tracking-wider text-muted-foreground hover:border-zinc-500 disabled:opacity-40"
               >
                 <RotateCcw className="h-4 w-4" />
                 RESET ROOM
@@ -1212,7 +1320,7 @@ export function WitnessInvestigation({
               <ChevronLeft className="h-4 w-4" /> BACK TO CREDIBILITY
             </button>
 
-            {!done && submitted && (
+            {!done && submitted && (serverResult?.passed ?? evaluation.totalScore >= 50) && (
               <button
                 onClick={onComplete}
                 className="flex items-center gap-2 border border-violet-400 bg-violet-950/40 px-5 py-2.5 font-mono text-xs font-bold text-violet-300 transition-colors hover:bg-violet-900/60"

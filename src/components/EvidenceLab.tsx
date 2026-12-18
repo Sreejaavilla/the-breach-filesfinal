@@ -32,6 +32,10 @@ import {
   VERDICT_LIMITATIONS,
   VERDICT_NEXT_STEPS,
 } from "../lib/stage3-evidence";
+import { submitStageServerFn } from "../api/submissions";
+import { getSupabaseClient } from "../lib/supabase-client";
+import { notifyLeaderboardUpdate } from "./LeaderboardView";
+import { LOCAL_UNSAVED_MESSAGE } from "../lib/persistence-status";
 
 type Icon = ComponentType<{ className?: string }>;
 
@@ -52,9 +56,32 @@ type ClaimAssessment = {
   justification: string;
 };
 
-export function EvidenceLab({ done, onComplete }: { done: boolean; onComplete: () => void }) {
+export interface EvidenceLabProps {
+  done: boolean;
+  onComplete: () => void;
+  authToken?: string;
+  onProgressUpdate?: (completedStages: number[]) => void;
+  onLeaderboardUpdate?: () => void;
+}
+
+export function EvidenceLab({
+  done,
+  onComplete,
+  authToken,
+  onProgressUpdate,
+  onLeaderboardUpdate,
+}: EvidenceLabProps) {
   // Navigation & phase state
   const [activePhase, setActivePhase] = useState<AnalysisPhase>("intake");
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState("");
+  const [serverResult, setServerResult] = useState<{
+    score: number;
+    passed: boolean;
+    remarks: string;
+    persistedToSupabase: boolean;
+    persistenceMessage: string;
+  } | null>(null);
 
   // Phase A: Intake & Provenance State
   const [selectedArtifactId, setSelectedArtifactId] = useState<string>("ART-ACQ-301");
@@ -309,6 +336,73 @@ export function EvidenceLab({ done, onComplete }: { done: boolean; onComplete: (
     setAlternativeTheory("");
     setSelectedNextStepId("");
     setSubmitted(false);
+    setServerResult(null);
+    setSubmitError("");
+  };
+
+  const handleSubmit = async () => {
+    if (!isPhaseDComplete || submitting) return;
+
+    setSubmitting(true);
+    setSubmitError("");
+    setServerResult(null);
+
+    try {
+      const supabase = getSupabaseClient();
+      let activeToken = authToken;
+      if (!activeToken && supabase) {
+        const { data: sessionData } = await supabase.auth.getSession();
+        activeToken = sessionData.session?.access_token;
+      }
+
+      const result = await submitStageServerFn({
+        data: {
+          stageId: 3,
+          payload: {
+            classifications,
+            comparisonsLedger,
+            claimAssessments,
+            selectedFindingId,
+            selectedLimitationId,
+            selectedNextStepId,
+            alternativeTheory,
+          },
+          authToken: activeToken,
+        },
+      });
+
+      setServerResult({
+        score: result.score,
+        passed: result.passed,
+        remarks: result.remarks,
+        persistedToSupabase: result.persistedToSupabase,
+        persistenceMessage: result.persistenceMessage,
+      });
+      setSubmitted(true);
+
+      if (result.passed && result.completedStages && onProgressUpdate) {
+        onProgressUpdate(result.completedStages);
+      }
+
+      if (result.persistedToSupabase) {
+        onLeaderboardUpdate?.();
+        notifyLeaderboardUpdate();
+      }
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error ? err.message : "Stage 3 submission failed. Please try again.",
+      );
+      setServerResult({
+        score: evaluation.totalScore,
+        passed: evaluation.totalScore >= 50,
+        remarks: "Local offline check completed (Server submission error).",
+        persistedToSupabase: false,
+        persistenceMessage: LOCAL_UNSAVED_MESSAGE,
+      });
+      setSubmitted(true);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -1453,7 +1547,9 @@ export function EvidenceLab({ done, onComplete }: { done: boolean; onComplete: (
                   <span className="font-mono text-[10px] font-bold uppercase text-cyan-400">
                     Lead Forensic Examiner Remarks:{" "}
                   </span>
-                  {evaluation.isOptimalFinding ? (
+                  {serverResult?.remarks ? (
+                    <span className="text-zinc-300">{serverResult.remarks}</span>
+                  ) : evaluation.isOptimalFinding ? (
                     <span className="text-zinc-300">
                       Exemplary forensic discipline. You correctly distinguished byte-identical
                       staging from uncorroborated external receipt, recognized that working-copy
@@ -1469,26 +1565,46 @@ export function EvidenceLab({ done, onComplete }: { done: boolean; onComplete: (
                     </span>
                   )}
                 </div>
+
+                {/* Supabase Persistence Status */}
+                <div className="mt-3 border-t border-zinc-800 pt-3 text-xs text-muted-foreground">
+                  Supabase Database:{" "}
+                  <span
+                    className={`font-mono ${
+                      serverResult?.persistedToSupabase
+                        ? "font-semibold text-emerald-400"
+                        : "text-warning"
+                    }`}
+                  >
+                    {serverResult?.persistenceMessage || LOCAL_UNSAVED_MESSAGE}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {submitError && (
+              <div className="mt-4 border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+                Submission error: {submitError}
               </div>
             )}
 
             {/* Action Bar */}
             <div className="mt-5 flex flex-wrap gap-3 border-t border-zinc-800 pt-4">
               <button
-                onClick={() => {
-                  setSubmitted(false);
-                  if (isPhaseDComplete) setSubmitted(true);
-                }}
-                disabled={!isPhaseDComplete}
+                onClick={handleSubmit}
+                disabled={!isPhaseDComplete || submitting}
                 className="flex items-center gap-2 bg-cyan-500 px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider text-black transition-colors hover:bg-cyan-400 disabled:opacity-40"
               >
                 <Send className="h-4 w-4" />
-                SUBMIT FORENSIC LABORATORY FINDINGS
+                {submitting
+                  ? "VALIDATING ON SERVER..."
+                  : "SUBMIT FORENSIC LABORATORY FINDINGS"}
               </button>
 
               <button
                 onClick={resetAll}
-                className="flex items-center gap-2 border border-zinc-700 px-4 py-2.5 font-mono text-xs tracking-wider text-muted-foreground hover:border-zinc-500"
+                disabled={submitting}
+                className="flex items-center gap-2 border border-zinc-700 px-4 py-2.5 font-mono text-xs tracking-wider text-muted-foreground hover:border-zinc-500 disabled:opacity-40"
               >
                 <RotateCcw className="h-4 w-4" />
                 RESET LAB WORKBENCH
@@ -1512,7 +1628,7 @@ export function EvidenceLab({ done, onComplete }: { done: boolean; onComplete: (
               <ChevronLeft className="h-4 w-4" /> BACK TO CORRELATION
             </button>
 
-            {!done && submitted && (
+            {!done && submitted && (serverResult?.passed ?? evaluation.totalScore >= 50) && (
               <button
                 onClick={onComplete}
                 className="flex items-center gap-2 border border-cyan-400 bg-cyan-950/40 px-5 py-2.5 font-mono text-xs font-bold text-cyan-300 transition-colors hover:bg-cyan-900/60"

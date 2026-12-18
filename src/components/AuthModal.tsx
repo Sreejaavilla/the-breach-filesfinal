@@ -46,6 +46,8 @@ export function AuthModal({ user, onAuthChange, onClose, initialMode = "signin" 
             data: {
               username: username.trim() || email.split("@")[0],
             },
+            emailRedirectTo:
+              typeof window !== "undefined" ? window.location.origin : undefined,
           },
         });
 

@@ -1,13 +1,19 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useEffect, useMemo, useState, type ComponentType } from "react";
+import { useEffect, useMemo, useState, useCallback, type ComponentType } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { AccessInvestigation } from "../components/AccessInvestigation";
 import { EvidenceLab } from "../components/EvidenceLab";
 import { WitnessInvestigation } from "../components/WitnessInvestigation";
 import { IncidentResponse } from "../components/IncidentResponse";
-import { LeaderboardView } from "../components/LeaderboardView";
+import {
+  LeaderboardView,
+  LEADERBOARD_QUERY_KEY,
+  notifyLeaderboardUpdate,
+} from "../components/LeaderboardView";
 import { AuthModal } from "../components/AuthModal";
 import { getSupabaseClient } from "../lib/supabase-client";
 import { submitStageServerFn } from "../api/submissions";
+import { LOCAL_UNSAVED_MESSAGE } from "../lib/persistence-status";
 import {
   LayoutDashboard,
   Network,
@@ -310,36 +316,53 @@ function Dashboard() {
     const supabase = getSupabaseClient();
     if (!supabase) return;
 
+    const loadUserData = async (currentSession: {
+      access_token: string;
+      user: { id: string; email?: string; user_metadata?: Record<string, any> };
+    } | null) => {
+      if (!currentSession?.user) {
+        setUser(null);
+        setAuthToken(undefined);
+        setCompleted(0);
+        return;
+      }
+
+      setAuthToken(currentSession.access_token);
+
+      try {
+        const { data: profile } = await supabase
+          .from("profiles")
+          .select("username, role")
+          .eq("id", currentSession.user.id)
+          .maybeSingle();
+
+        setUser({
+          id: currentSession.user.id,
+          email: currentSession.user.email,
+          username: profile?.username || currentSession.user.user_metadata?.username,
+          role: profile?.role || "participant",
+        });
+
+        const { data: progressData } = await supabase
+          .from("user_progress")
+          .select("completed_stages")
+          .eq("user_id", currentSession.user.id)
+          .maybeSingle();
+
+        if (progressData?.completed_stages && Array.isArray(progressData.completed_stages)) {
+          setCompleted(Math.max(0, ...progressData.completed_stages));
+        }
+      } catch (err) {
+        console.warn("User data loading note:", err);
+      }
+    };
+
     const initAuth = async () => {
       try {
         const {
           data: { session },
         } = await supabase.auth.getSession();
-        if (session?.user) {
-          setAuthToken(session.access_token);
-          const { data: profile } = await supabase
-            .from("profiles")
-            .select("username, role")
-            .eq("id", session.user.id)
-            .maybeSingle();
-
-          setUser({
-            id: session.user.id,
-            email: session.user.email,
-            username: profile?.username || session.user.user_metadata?.username,
-            role: profile?.role || "participant",
-          });
-
-          const { data: progressData } = await supabase
-            .from("user_progress")
-            .select("completed_stages")
-            .eq("user_id", session.user.id)
-            .maybeSingle();
-
-          if (progressData?.completed_stages && Array.isArray(progressData.completed_stages)) {
-            setCompleted(Math.max(0, ...progressData.completed_stages));
-          }
-        }
+        await loadUserData(session);
       } catch (err) {
         console.warn("Auth initialization note:", err);
       }
@@ -347,21 +370,10 @@ function Dashboard() {
 
     initAuth();
 
-    const { data: authSubscription } = supabase.auth.onAuthStateChange((event, session) => {
-      if (session?.user) {
-        setAuthToken(session.access_token);
-        setUser({
-          id: session.user.id,
-          email: session.user.email,
-          username: session.user.user_metadata?.username,
-          role: "participant",
-        });
-        if (event === "PASSWORD_RECOVERY") {
-          setShowAuthModal(true);
-        }
-      } else {
-        setUser(null);
-        setAuthToken(undefined);
+    const { data: authSubscription } = supabase.auth.onAuthStateChange(async (event, session) => {
+      await loadUserData(session);
+      if (session?.user && event === "PASSWORD_RECOVERY") {
+        setShowAuthModal(true);
       }
     });
 
@@ -396,6 +408,21 @@ function Dashboard() {
     })),
     { key: "leaderboard", label: "Leaderboard", icon: Trophy, locked: false },
   ];
+
+  let queryClient: ReturnType<typeof useQueryClient> | null = null;
+  try {
+    queryClient = useQueryClient();
+  } catch {
+    queryClient = null;
+  }
+
+  const handleLeaderboardUpdate = useCallback(() => {
+    if (queryClient) {
+      queryClient.invalidateQueries({ queryKey: LEADERBOARD_QUERY_KEY });
+      void queryClient.refetchQueries({ queryKey: LEADERBOARD_QUERY_KEY });
+    }
+    notifyLeaderboardUpdate();
+  }, [queryClient]);
 
   const activeStage = STAGES.find((stage) => stage.key === view);
 
@@ -480,6 +507,10 @@ function Dashboard() {
                 setCompleted((value) => Math.max(value, activeStage.id));
                 setView("overview");
               }}
+              onProgressUpdate={(completedStages) => {
+                setCompleted((value) => Math.max(value, ...completedStages));
+              }}
+              onLeaderboardUpdate={handleLeaderboardUpdate}
             />
           ) : (
             <Overview completed={completed} unlocked={unlocked} open={open} />
@@ -525,6 +556,7 @@ function Dashboard() {
                 setUser(null);
                 setAuthToken(undefined);
               }
+              handleLeaderboardUpdate();
             });
           }}
           onClose={() => setShowAuthModal(false)}
@@ -667,12 +699,16 @@ function StageView({
   authToken,
   onBack,
   onComplete,
+  onProgressUpdate,
+  onLeaderboardUpdate,
 }: {
   stage: Stage;
   done: boolean;
   authToken?: string;
   onBack: () => void;
   onComplete: () => void;
+  onProgressUpdate?: (completedStages: number[]) => void;
+  onLeaderboardUpdate?: () => void;
 }) {
   return (
     <div className="mx-auto max-w-6xl space-y-4">
@@ -684,15 +720,45 @@ function StageView({
       </button>
 
       {stage.id === 1 ? (
-        <NetworkInvestigation done={done} authToken={authToken} onComplete={onComplete} />
+        <NetworkInvestigation
+          done={done}
+          authToken={authToken}
+          onComplete={onComplete}
+          onProgressUpdate={onProgressUpdate}
+          onLeaderboardUpdate={onLeaderboardUpdate}
+        />
       ) : stage.id === 2 ? (
-        <AccessInvestigation done={done} onComplete={onComplete} />
+        <AccessInvestigation
+          done={done}
+          authToken={authToken}
+          onComplete={onComplete}
+          onProgressUpdate={onProgressUpdate}
+          onLeaderboardUpdate={onLeaderboardUpdate}
+        />
       ) : stage.id === 3 ? (
-        <EvidenceLab done={done} onComplete={onComplete} />
+        <EvidenceLab
+          done={done}
+          authToken={authToken}
+          onComplete={onComplete}
+          onProgressUpdate={onProgressUpdate}
+          onLeaderboardUpdate={onLeaderboardUpdate}
+        />
       ) : stage.id === 4 ? (
-        <WitnessInvestigation done={done} onComplete={onComplete} />
+        <WitnessInvestigation
+          done={done}
+          authToken={authToken}
+          onComplete={onComplete}
+          onProgressUpdate={onProgressUpdate}
+          onLeaderboardUpdate={onLeaderboardUpdate}
+        />
       ) : stage.id === 5 ? (
-        <IncidentResponse done={done} onComplete={onComplete} />
+        <IncidentResponse
+          done={done}
+          authToken={authToken}
+          onComplete={onComplete}
+          onProgressUpdate={onProgressUpdate}
+          onLeaderboardUpdate={onLeaderboardUpdate}
+        />
       ) : (
         <Panel
           title={`Stage ${String(stage.id).padStart(2, "0")} - ${stage.title}`}
@@ -712,10 +778,14 @@ function NetworkInvestigation({
   done,
   authToken,
   onComplete,
+  onProgressUpdate,
+  onLeaderboardUpdate,
 }: {
   done: boolean;
   authToken?: string;
   onComplete: () => void;
+  onProgressUpdate?: (completedStages: number[]) => void;
+  onLeaderboardUpdate?: () => void;
 }) {
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState<(typeof CATEGORIES)[number]>("ALL");
@@ -734,6 +804,8 @@ function NetworkInvestigation({
   const [serverPassed, setServerPassed] = useState(false);
   const [serverRemarks, setServerRemarks] = useState("");
   const [syncedToSupabase, setSyncedToSupabase] = useState(false);
+  const [persistenceMessage, setPersistenceMessage] = useState("");
+  const [serverValidated, setServerValidated] = useState(false);
 
   const selectedRecord = EVIDENCE.find((record) => record.id === selectedId) ?? EVIDENCE[0]!;
 
@@ -794,30 +866,53 @@ function NetworkInvestigation({
     setServerScore(null);
     setServerPassed(false);
     setServerRemarks("");
+    setSyncedToSupabase(false);
+    setPersistenceMessage("");
+    setServerValidated(false);
   };
 
   const handleSubmitReport = async () => {
     if (!reportComplete) return;
     setSubmitting(true);
     try {
+      const supabase = getSupabaseClient();
+      let activeToken = authToken;
+      if (!activeToken && supabase) {
+        const { data: sessionData } = await supabase.auth.getSession();
+        activeToken = sessionData.session?.access_token;
+      }
+
       const res = await submitStageServerFn({
         data: {
           stageId: 1,
           payload: { finding, evidenceIds, alternative, nextEvidence, reasoning },
-          authToken,
+          authToken: activeToken,
         },
       });
       setServerScore(res.score);
       setServerPassed(res.passed);
       setServerRemarks(res.remarks);
       setSyncedToSupabase(res.persistedToSupabase);
+      setPersistenceMessage(res.persistenceMessage);
+      setServerValidated(true);
       setSubmitted(true);
+
+      if (res.passed && res.completedStages && onProgressUpdate) {
+        onProgressUpdate(res.completedStages);
+      }
+
+      if (res.persistedToSupabase) {
+        onLeaderboardUpdate?.();
+        notifyLeaderboardUpdate();
+      }
     } catch {
       const localScore = reportScore();
       setServerScore(localScore);
       setServerPassed(localScore >= 50);
-      setServerRemarks("Preliminary local automated check completed.");
+      setServerRemarks("Preliminary local automated check completed. This is not a database save.");
       setSyncedToSupabase(false);
+      setPersistenceMessage(LOCAL_UNSAVED_MESSAGE);
+      setServerValidated(false);
       setSubmitted(true);
     } finally {
       setSubmitting(false);
@@ -1204,7 +1299,9 @@ function NetworkInvestigation({
                 <CheckCircle2 className="h-4 w-4" />
                 {syncedToSupabase
                   ? "REPORT VERIFIED & SYNCED TO SUPABASE"
-                  : "REPORT RECORDED LOCALLY (SERVER VALIDATED)"}
+                  : serverValidated
+                    ? "REPORT SERVER-VALIDATED — NOT SAVED TO LEADERBOARD"
+                    : "LOCAL SCORE ONLY — NOT SAVED TO LEADERBOARD"}
               </div>
               <span className="text-[10px] uppercase tracking-wider text-muted-foreground">
                 STAGE 01 EVALUATION
@@ -1212,12 +1309,17 @@ function NetworkInvestigation({
             </div>
             <div className="mt-2 font-mono text-2xl">
               {serverScore ?? score}/100{" "}
-              <span className="text-xs text-muted-foreground">SERVER VALIDATED</span>
+              <span className="text-xs text-muted-foreground">
+                {serverValidated ? "SERVER VALIDATED" : "LOCAL FALLBACK"}
+              </span>
             </div>
             <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
               {serverRemarks ||
                 "This score was verified by server-side forensic validation. Evidence citations and alternative explanations were evaluated."}
             </p>
+            {persistenceMessage && (
+              <p className="mt-2 font-mono text-[10px] text-warning">{persistenceMessage}</p>
+            )}
           </div>
         )}
 

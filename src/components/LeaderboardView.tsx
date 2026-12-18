@@ -1,8 +1,25 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useCallback } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getLeaderboardServerFn } from "../api/submissions";
+import { getSupabaseClient, isSupabaseConfigured } from "../lib/supabase-client";
 import { Trophy, Shield, RefreshCw, AlertCircle, CheckCircle2 } from "lucide-react";
 
-type LeaderboardEntry = {
+export const LEADERBOARD_QUERY_KEY = ["leaderboard"] as const;
+export const LEADERBOARD_CHANNEL_NAME = "breach_leaderboard_channel";
+
+export function notifyLeaderboardUpdate() {
+  if (typeof window !== "undefined" && "BroadcastChannel" in window) {
+    try {
+      const channel = new BroadcastChannel(LEADERBOARD_CHANNEL_NAME);
+      channel.postMessage({ type: "LEADERBOARD_REFRESH", timestamp: Date.now() });
+      channel.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export type LeaderboardEntry = {
   username: string;
   total_score: number;
   stages_completed: number;
@@ -11,12 +28,101 @@ type LeaderboardEntry = {
 };
 
 export function LeaderboardView() {
+  let queryClient: ReturnType<typeof useQueryClient> | null = null;
+  try {
+    queryClient = useQueryClient();
+  } catch {
+    queryClient = null;
+  }
+
+  if (queryClient) {
+    return <ConnectedLeaderboard queryClient={queryClient} />;
+  }
+
+  return <FallbackLeaderboard />;
+}
+
+function ConnectedLeaderboard({
+  queryClient,
+}: {
+  queryClient: ReturnType<typeof useQueryClient>;
+}) {
+  const { data, isLoading, isFetching, refetch } = useQuery({
+    queryKey: LEADERBOARD_QUERY_KEY,
+    queryFn: async () => {
+      return await getLeaderboardServerFn();
+    },
+    refetchInterval: 5000,
+    staleTime: 1000,
+  });
+
+  const entries = (data?.entries as LeaderboardEntry[]) || [];
+  const connected = data?.connected ?? false;
+  const message = data?.message || "";
+  const loading = isLoading;
+
+  // Supabase Realtime channel for instant cross-client updates
+  useEffect(() => {
+    const supabase = getSupabaseClient();
+    if (!supabase || !isSupabaseConfigured) return;
+
+    try {
+      const channel = supabase
+        .channel("realtime-leaderboard-listener")
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "user_progress" },
+          () => {
+            queryClient.invalidateQueries({ queryKey: LEADERBOARD_QUERY_KEY });
+          },
+        )
+        .subscribe();
+
+      return () => {
+        supabase.removeChannel(channel);
+      };
+    } catch (err) {
+      console.warn("Supabase realtime leaderboard subscription note:", err);
+    }
+  }, [queryClient]);
+
+  // Cross-tab broadcast channel for immediate multi-tab updates
+  useEffect(() => {
+    if (typeof window === "undefined" || !("BroadcastChannel" in window)) return;
+    try {
+      const channel = new BroadcastChannel(LEADERBOARD_CHANNEL_NAME);
+      channel.onmessage = (event) => {
+        if (event.data?.type === "LEADERBOARD_REFRESH") {
+          queryClient.invalidateQueries({ queryKey: LEADERBOARD_QUERY_KEY });
+        }
+      };
+      return () => {
+        channel.close();
+      };
+    } catch {
+      // ignore
+    }
+  }, [queryClient]);
+
+  return (
+    <LeaderboardTable
+      entries={entries}
+      connected={connected}
+      loading={loading}
+      isFetching={isFetching}
+      message={message}
+      onRefresh={() => refetch()}
+    />
+  );
+}
+
+function FallbackLeaderboard() {
   const [entries, setEntries] = useState<LeaderboardEntry[]>([]);
   const [connected, setConnected] = useState(false);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState<string>("");
 
-  const loadLeaderboard = async () => {
+  const loadLeaderboard = useCallback(async () => {
     setLoading(true);
     try {
       const response = await getLeaderboardServerFn();
@@ -29,11 +135,39 @@ export function LeaderboardView() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     loadLeaderboard();
-  }, []);
+  }, [loadLeaderboard]);
+
+  return (
+    <LeaderboardTable
+      entries={entries}
+      connected={connected}
+      loading={loading}
+      isFetching={false}
+      message={message}
+      onRefresh={loadLeaderboard}
+    />
+  );
+}
+
+function LeaderboardTable({
+  entries,
+  connected,
+  loading,
+  isFetching,
+  message,
+  onRefresh,
+}: {
+  entries: LeaderboardEntry[];
+  connected: boolean;
+  loading: boolean;
+  isFetching: boolean;
+  message: string;
+  onRefresh: () => void;
+}) {
 
   return (
     <div className="space-y-5">
@@ -65,11 +199,11 @@ export function LeaderboardView() {
           </div>
 
           <button
-            onClick={loadLeaderboard}
-            disabled={loading}
+            onClick={onRefresh}
+            disabled={loading || isFetching}
             className="flex items-center gap-1.5 border border-border px-3 py-1 font-mono text-xs text-muted-foreground hover:border-primary hover:text-primary disabled:opacity-50"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /> REFRESH
+            <RefreshCw className={`h-3.5 w-3.5 ${loading || isFetching ? "animate-spin" : ""}`} /> REFRESH
           </button>
         </div>
       </div>

@@ -239,23 +239,37 @@ export function validateStage3(payload: Stage3Payload): StageValidationResult {
 
   // 2. Hash Integrity Score (up to 25 pts)
   let integrityScore = 0;
-  const hasBitstreamIdentity = comparisonsLedger.some(
-    (c) =>
-      ((c.artifactA === "ART-ACQ-301" && c.artifactB === "ART-EXP-302") ||
-        (c.artifactA === "ART-EXP-302" && c.artifactB === "ART-ACQ-301")) &&
-      c.relation === "identical",
-  );
-  const hasWorkingCopyDifference = comparisonsLedger.some(
-    (c) =>
-      ((c.artifactA === "ART-ACQ-301" && c.artifactB === "ART-WRK-304") ||
-        (c.artifactA === "ART-WRK-304" && c.artifactB === "ART-ACQ-301")) &&
-      c.relation === "altered_metadata",
-  );
-  const hasIncomparableOrDecoy = comparisonsLedger.some(
-    (c) =>
-      (c.artifactA === "ART-DUP-305" || c.artifactB === "ART-DUP-305") &&
-      c.relation === "incomparable",
-  );
+  const hasBitstreamIdentity = comparisonsLedger.some((c) => {
+    const a = c.artifactA || (c as any).slotAId;
+    const b = c.artifactB || (c as any).slotBId;
+    const rel = c.relation || (c as any).verdict;
+    return (
+      ((a === "ART-ACQ-301" && b === "ART-EXP-302") ||
+        (a === "ART-EXP-302" && b === "ART-ACQ-301") ||
+        (a === "ART-ACQ-301" && b === "ART-VER-307")) &&
+      rel === "identical"
+    );
+  });
+  const hasWorkingCopyDifference = comparisonsLedger.some((c) => {
+    const a = c.artifactA || (c as any).slotAId;
+    const b = c.artifactB || (c as any).slotBId;
+    const rel = c.relation || (c as any).verdict;
+    return (
+      ((a === "ART-ACQ-301" && b === "ART-WRK-304") ||
+        (a === "ART-WRK-304" && b === "ART-ACQ-301") ||
+        (a === "ART-ACQ-301" && b === "ART-OBJ-303")) &&
+      (rel === "different" || rel === "altered_metadata")
+    );
+  });
+  const hasIncomparableOrDecoy = comparisonsLedger.some((c) => {
+    const a = c.artifactA || (c as any).slotAId;
+    const b = c.artifactB || (c as any).slotBId;
+    const rel = c.relation || (c as any).verdict;
+    return (
+      (a === "ART-DUP-305" || b === "ART-DUP-305") &&
+      (rel === "different" || rel === "incomparable")
+    );
+  });
 
   if (hasBitstreamIdentity) integrityScore += 10;
   if (hasWorkingCopyDifference) integrityScore += 10;
@@ -328,17 +342,24 @@ export type Stage4Payload = {
     { status: string; citedEvidenceIds?: string[]; justification?: string }
   >;
   accountPreference?: string;
+  selectedAccount?: string;
   conferenceUnresolvedId?: string;
+  selectedUnresolved?: string;
   conferenceExplainedId?: string;
+  selectedExplained?: string;
   conferenceNextInquiryId?: string;
+  selectedInquiry?: string;
 };
 
 export function validateStage4(payload: Stage4Payload): StageValidationResult {
   const claimEvaluations = payload.claimEvaluations || {};
-  const accountPreference = payload.accountPreference || "";
-  const conferenceUnresolvedId = payload.conferenceUnresolvedId || "";
-  const conferenceExplainedId = payload.conferenceExplainedId || "";
-  const conferenceNextInquiryId = payload.conferenceNextInquiryId || "";
+  const accountPreference = payload.accountPreference || payload.selectedAccount || "";
+  const conferenceUnresolvedId =
+    payload.conferenceUnresolvedId || payload.selectedUnresolved || "";
+  const conferenceExplainedId =
+    payload.conferenceExplainedId || payload.selectedExplained || "";
+  const conferenceNextInquiryId =
+    payload.conferenceNextInquiryId || payload.selectedInquiry || "";
 
   // 1. Claims checks (max 30)
   const expectedClaimStatuses: Record<string, string> = {

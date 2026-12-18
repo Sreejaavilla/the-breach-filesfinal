@@ -13,7 +13,9 @@ describe("Database Schema & Security RLS Integrity", () => {
   const migrationSql = fs.readFileSync(migrationPath, "utf-8");
 
   it("ensures schema.sql and migration SQL are synchronized", () => {
-    expect(schemaSql.trim()).toEqual(migrationSql.trim());
+    expect(schemaSql.replace(/\r\n/g, "\n").trim()).toEqual(
+      migrationSql.replace(/\r\n/g, "\n").trim(),
+    );
   });
 
   it("enforces Row Level Security on all core application tables", () => {

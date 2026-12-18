@@ -18,6 +18,10 @@ import {
   SAFE_RECOVERY_STEPS,
   calculateIncidentResponseScore,
 } from "../lib/stage5-response";
+import { submitStageServerFn } from "../api/submissions";
+import { getSupabaseClient } from "../lib/supabase-client";
+import { notifyLeaderboardUpdate } from "./LeaderboardView";
+import { LOCAL_UNSAVED_MESSAGE } from "../lib/persistence-status";
 
 type Phase = 1 | 2 | 3 | 4 | "completion";
 
@@ -49,15 +53,23 @@ interface Phase4State {
   nextInvestigationSteps: string;
 }
 
+export interface IncidentResponseProps {
+  done: boolean;
+  onComplete: () => void;
+  initialPhase?: Phase | 5;
+  authToken?: string;
+  onProgressUpdate?: (completedStages: number[]) => void;
+  onLeaderboardUpdate?: () => void;
+}
+
 export function IncidentResponse({
   done,
   onComplete,
   initialPhase = 1,
-}: {
-  done: boolean;
-  onComplete: () => void;
-  initialPhase?: Phase | 5;
-}) {
+  authToken,
+  onProgressUpdate,
+  onLeaderboardUpdate,
+}: IncidentResponseProps) {
   const normalizedInitial: Phase = initialPhase === 5 ? "completion" : initialPhase;
   const [currentPhase, setCurrentPhase] = useState<Phase>(normalizedInitial);
   const [highestVisitedPhase, setHighestVisitedPhase] = useState<number>(
@@ -65,6 +77,15 @@ export function IncidentResponse({
   );
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [isSubmitted, setIsSubmitted] = useState(done);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState("");
+  const [serverResult, setServerResult] = useState<{
+    score: number;
+    passed: boolean;
+    remarks: string;
+    persistedToSupabase: boolean;
+    persistenceMessage: string;
+  } | null>(null);
 
   // Phase 1 State
   const [phase1, setPhase1] = useState<Phase1State>({
@@ -206,7 +227,78 @@ export function IncidentResponse({
     setCurrentPhase(1);
     setHighestVisitedPhase(1);
     setIsSubmitted(false);
+    setServerResult(null);
+    setSubmitError("");
     setShowResetConfirm(false);
+  };
+
+  const handleSubmitResponse = async () => {
+    if (!isPhase4Valid || submitting) return;
+
+    setIsSubmitted(true);
+    setHighestVisitedPhase(5);
+    setCurrentPhase("completion");
+    onComplete();
+
+    setSubmitting(true);
+    setSubmitError("");
+    setServerResult(null);
+
+    try {
+      const supabase = getSupabaseClient();
+      let activeToken = authToken;
+      if (!activeToken && supabase) {
+        const { data: sessionData } = await supabase.auth.getSession();
+        activeToken = sessionData.session?.access_token;
+      }
+
+      const result = await submitStageServerFn({
+        data: {
+          stageId: 5,
+          payload: {
+            phase1,
+            phase2,
+            phase3,
+            phase4,
+          },
+          authToken: activeToken,
+        },
+      });
+
+      setServerResult({
+        score: result.score,
+        passed: result.passed,
+        remarks: result.remarks,
+        persistedToSupabase: result.persistedToSupabase,
+        persistenceMessage: result.persistenceMessage,
+      });
+
+      if (result.completedStages && onProgressUpdate) {
+        onProgressUpdate(result.completedStages);
+      }
+
+      if (result.persistedToSupabase) {
+        onLeaderboardUpdate?.();
+        notifyLeaderboardUpdate();
+      }
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error ? err.message : "Stage 5 submission failed. Please try again.",
+      );
+      setServerResult({
+        score: scoreBreakdown.total,
+        passed: scoreBreakdown.total >= 50 && !scoreBreakdown.hasDestructiveActions,
+        remarks: "Local offline check completed (Server submission error).",
+        persistedToSupabase: false,
+        persistenceMessage: LOCAL_UNSAVED_MESSAGE,
+      });
+      setIsSubmitted(true);
+      setHighestVisitedPhase(5);
+      setCurrentPhase("completion");
+      onComplete();
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const phases = [
@@ -1225,17 +1317,14 @@ export function IncidentResponse({
               </button>
 
               <button
-                onClick={() => {
-                  setIsSubmitted(true);
-                  setHighestVisitedPhase(5);
-                  setCurrentPhase("completion");
-                  onComplete();
-                }}
-                disabled={!isPhase4Valid}
+                onClick={handleSubmitResponse}
+                disabled={!isPhase4Valid || submitting}
                 className="flex items-center gap-2 bg-emerald-500 px-6 py-2.5 font-mono text-xs font-bold uppercase tracking-wider text-black transition-colors hover:bg-emerald-400 disabled:opacity-40"
               >
                 <Send className="h-4 w-4" />
-                COMPLETE INVESTIGATION & SUBMIT RESPONSE
+                {submitting
+                  ? "VALIDATING ON SERVER..."
+                  : "COMPLETE INVESTIGATION & SUBMIT RESPONSE"}
               </button>
             </div>
           </div>
@@ -1388,8 +1477,37 @@ export function IncidentResponse({
                       evidentiary boundaries, and properly prioritized non-destructive containment.
                     </div>
                   )}
+
+                {serverResult?.remarks && (
+                  <div className="mt-3 border-t border-border/80 pt-3 text-xs text-muted-foreground">
+                    <span className="font-mono text-[10px] font-bold uppercase text-emerald-400">
+                      Authoritative Validation Remarks:{" "}
+                    </span>
+                    <span className="text-zinc-200">{serverResult.remarks}</span>
+                  </div>
+                )}
+
+                {/* Supabase Persistence Status */}
+                <div className="mt-3 border-t border-border/80 pt-3 text-xs text-muted-foreground">
+                  Supabase Database:{" "}
+                  <span
+                    className={`font-mono ${
+                      serverResult?.persistedToSupabase
+                        ? "font-semibold text-emerald-400"
+                        : "text-warning"
+                    }`}
+                  >
+                    {serverResult?.persistenceMessage || LOCAL_UNSAVED_MESSAGE}
+                  </span>
+                </div>
               </div>
             </div>
+
+            {submitError && (
+              <div className="mt-4 border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+                Submission error: {submitError}
+              </div>
+            )}
 
             {/* Evidence-Based Case Conclusions */}
             <div className="mt-6 space-y-4">

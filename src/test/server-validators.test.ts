@@ -143,5 +143,54 @@ describe("Authoritative Server-side Stage Validators", () => {
       expect(res.passed).toBe(true);
       expect(res.completedStages).toContain(1);
     });
+
+    it("evaluates Stage 2 via server function handler", async () => {
+      const { executeStageSubmission } = await import("../server/submissions.server");
+      const res = await executeStageSubmission({
+        stageId: 2,
+        payload: {
+          finding:
+            "svc-exportbridge accessed the roadmap via a legitimate automated STS token and overprivileged inherited permissions triggered by Config v17; external delivery and human motive remain unestablished.",
+          evidenceIds: ["IAM-POL-201", "CFG-AUD-202", "ACL-CHK-206", "STS-ISS-208", "AUTH-EVAL-212"],
+          timelineIds: ["IAM-POL-201", "CFG-AUD-202", "STS-ISS-208", "AUTH-EVAL-212", "OBJ-RET-213"],
+          establishedVsUnknown:
+            "Machine auth was legitimate; human motive and post-staging transmission remain unproven.",
+          alternative: "Configuration change oversight during routine quarterly updates.",
+          nextEvidence: "GitLab commit review telemetry and SEC-5519 ticket logs.",
+          reasoning:
+            "Config v17 deployment at 09:12 allowed svc-exportbridge to inherit overprivileged read access via STS token at 09:32.",
+        },
+      });
+
+      expect(res.success).toBe(true);
+      expect(res.score).toBeGreaterThanOrEqual(75);
+      expect(res.passed).toBe(true);
+      expect(res.completedStages).toContain(2);
+      expect(res.persistedToSupabase).toBe(false);
+      expect(["no_auth", "not_configured"]).toContain(res.persistenceStatus);
+    });
+
+    it("handles missing/invalid auth token safely without reporting false persistence", async () => {
+      const { executeStageSubmission } = await import("../server/submissions.server");
+      const res = await executeStageSubmission({
+        stageId: 2,
+        payload: {
+          finding:
+            "svc-exportbridge accessed the roadmap via a legitimate automated STS token and overprivileged inherited permissions triggered by Config v17; external delivery and human motive remain unestablished.",
+          evidenceIds: ["IAM-POL-201", "CFG-AUD-202", "ACL-CHK-206", "STS-ISS-208", "AUTH-EVAL-212"],
+          timelineIds: ["IAM-POL-201", "CFG-AUD-202", "STS-ISS-208", "AUTH-EVAL-212", "OBJ-RET-213"],
+          establishedVsUnknown:
+            "Machine auth was legitimate; human motive and post-staging transmission remain unproven.",
+          alternative: "Configuration change oversight during routine quarterly updates.",
+          nextEvidence: "GitLab commit review telemetry and SEC-5519 ticket logs.",
+        },
+        authToken: "invalid-or-expired-token",
+      });
+
+      expect(res.success).toBe(true);
+      expect(res.persistedToSupabase).toBe(false);
+      expect(["auth_failed", "not_configured"]).toContain(res.persistenceStatus);
+      expect(res.persistenceMessage).not.toMatch(/PERSISTED/i);
+    });
   });
 });

@@ -73,11 +73,11 @@ describe("AuthModal — Participant Self-Registration, Login & Password Reset", 
       expect(mockSignUp).toHaveBeenCalledWith({
         email: "palmer@agency.internal",
         password: "SecurePass123!",
-        options: {
+        options: expect.objectContaining({
           data: {
             username: "agent_palmer",
           },
-        },
+        }),
       });
       expect(screen.getByText(/Account created and signed in successfully/i)).toBeInTheDocument();
       expect(onAuthChange).toHaveBeenCalledTimes(1);

@@ -1,5 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { ACCESS_EVIDENCE, ACCESS_CATEGORIES } from "../lib/stage2-evidence";
+import { AccessInvestigation } from "../components/AccessInvestigation";
+import { submitStageServerFn } from "../api/submissions";
+
+vi.mock("../api/submissions", () => ({
+  submitStageServerFn: vi.fn(),
+}));
+
+vi.mock("../lib/supabase-client", () => ({
+  getSupabaseClient: () => null,
+  isSupabaseConfigured: false,
+}));
 
 describe("Stage 2 — Access Investigation Evidence Integrity", () => {
   it("provides at least 12 interconnected evidence records", () => {
@@ -69,5 +81,229 @@ describe("Stage 2 — Access Investigation Evidence Integrity", () => {
     const times = ACCESS_EVIDENCE.map((r) => r.time);
     const sortedTimes = [...times].sort((a, b) => a.localeCompare(b));
     expect(times).toEqual(sortedTimes);
+  });
+});
+
+describe("Stage 2 — AccessInvestigation Component Interactions", () => {
+  it("renders Stage 2 panel and evidence vault correctly", () => {
+    const onComplete = vi.fn();
+    render(<AccessInvestigation done={false} onComplete={onComplete} />);
+
+    expect(
+      screen.getByText("Stage 02 - Access Investigation"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Access Evidence Vault")).toBeInTheDocument();
+    expect(screen.getAllByText("IAM-POL-201").length).toBeGreaterThan(0);
+    expect(
+      screen.queryByText(/This prototype stores progress in the current page state only/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it("filters evidence by category buttons and search query", () => {
+    const onComplete = vi.fn();
+    render(<AccessInvestigation done={false} onComplete={onComplete} />);
+
+    // Click CONFIG category filter
+    const configButton = screen.getByRole("button", { name: "CONFIG" });
+    fireEvent.click(configButton);
+    expect(screen.getByText("CFG-AUD-202")).toBeInTheDocument();
+
+    // Search query
+    const searchInput = screen.getByPlaceholderText(/Search IDs, principals/i);
+    fireEvent.change(searchInput, { target: { value: "CFG-DEP-203" } });
+    expect(screen.getByText("CFG-DEP-203")).toBeInTheDocument();
+  });
+
+  it("supports timeline record selection and bookmarking", () => {
+    const onComplete = vi.fn();
+    render(<AccessInvestigation done={false} onComplete={onComplete} />);
+
+    // Bookmark button
+    const bookmarkButton = screen.getByRole("button", {
+      name: /^bookmark$/i,
+    });
+    fireEvent.click(bookmarkButton);
+    expect(
+      screen.getByRole("button", { name: /bookmarked/i }),
+    ).toBeInTheDocument();
+
+    // Add to timeline
+    const timelineAddButton = screen.getByRole("button", {
+      name: /add to access timeline/i,
+    });
+    fireEvent.click(timelineAddButton);
+    expect(screen.getByText(/remove from access timeline/i)).toBeInTheDocument();
+  });
+
+  it("disables submit button until all required report fields satisfy minimums", () => {
+    const onComplete = vi.fn();
+    render(<AccessInvestigation done={false} onComplete={onComplete} />);
+
+    const submitButton = screen.getByRole("button", {
+      name: /submit investigation report/i,
+    });
+    expect(submitButton).toBeDisabled();
+
+    // Select primary finding
+    const select = screen.getByRole("combobox");
+    fireEvent.change(select, {
+      target: {
+        value:
+          "svc-exportbridge accessed the roadmap via a legitimate automated STS token and overprivileged inherited permissions triggered by Config v17; external delivery and human motive remain unestablished.",
+      },
+    });
+
+    // Enter evidence IDs
+    const evidenceInput = screen.getByPlaceholderText(
+      /Example: IAM-POL-201, CFG-AUD-202/i,
+    );
+    fireEvent.change(evidenceInput, {
+      target: { value: "IAM-POL-201, CFG-AUD-202, STS-ISS-208" },
+    });
+
+    // Enter textareas
+    const establishedTextarea = screen.getByPlaceholderText(
+      /Distinguish what the evidence establishes from what remains unknown/i,
+    );
+    fireEvent.change(establishedTextarea, {
+      target: {
+        value:
+          "Machine auth was legitimate; human motive and post-staging transmission remain unproven.",
+      },
+    });
+
+    const alternativeTextarea = screen.getByPlaceholderText(
+      /Explain an alternative cause and what facts support or weaken it/i,
+    );
+    fireEvent.change(alternativeTextarea, {
+      target: {
+        value:
+          "Configuration change oversight during routine quarterly updates.",
+      },
+    });
+
+    const nextEvidenceTextarea = screen.getByPlaceholderText(
+      /Specify the next log, artifact, or corroborating source you would request and why/i,
+    );
+    fireEvent.change(nextEvidenceTextarea, {
+      target: {
+        value:
+          "GitLab commit review telemetry and SEC-5519 ticket logs.",
+      },
+    });
+
+    const reasoningTextarea = screen.getByPlaceholderText(
+      /Explain the sequence from configuration and policy setup to token issuance/i,
+    );
+    fireEvent.change(reasoningTextarea, {
+      target: {
+        value:
+          "Config v17 deployment allowed svc-exportbridge to inherit overprivileged read access via STS token at 09:32.",
+      },
+    });
+
+    // Now all requirements are satisfied
+    expect(submitButton).not.toBeDisabled();
+  });
+
+  it("submits Stage 2 through the server function and does not treat scoring as a database save", async () => {
+    const submitMock = vi.mocked(submitStageServerFn);
+    submitMock.mockResolvedValue({
+      success: true,
+      stageId: 2,
+      score: 85,
+      passed: true,
+      remarks: "Server evaluation complete.",
+      breakdown: {},
+      persistedToSupabase: false,
+      persistenceStatus: "no_auth",
+      persistenceMessage:
+        "SCORED ON SERVER — Sign in to record this verified score on the live leaderboard.",
+      completedStages: [2],
+    });
+
+    const onComplete = vi.fn();
+    const onProgressUpdate = vi.fn();
+    render(
+      <AccessInvestigation
+        done={false}
+        onComplete={onComplete}
+        onProgressUpdate={onProgressUpdate}
+      />,
+    );
+
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: {
+        value:
+          "svc-exportbridge accessed the roadmap via a legitimate automated STS token and overprivileged inherited permissions triggered by Config v17; external delivery and human motive remain unestablished.",
+      },
+    });
+    fireEvent.change(
+      screen.getByPlaceholderText(/Example: IAM-POL-201, CFG-AUD-202/i),
+      { target: { value: "IAM-POL-201, CFG-AUD-202, STS-ISS-208" } },
+    );
+    fireEvent.change(
+      screen.getByPlaceholderText(
+        /Distinguish what the evidence establishes from what remains unknown/i,
+      ),
+      {
+        target: {
+          value:
+            "Machine auth was legitimate; human motive and post-staging transmission remain unproven.",
+        },
+      },
+    );
+    fireEvent.change(
+      screen.getByPlaceholderText(
+        /Explain an alternative cause and what facts support or weaken it/i,
+      ),
+      {
+        target: {
+          value:
+            "Configuration change oversight during routine quarterly updates.",
+        },
+      },
+    );
+    fireEvent.change(
+      screen.getByPlaceholderText(
+        /Specify the next log, artifact, or corroborating source you would request and why/i,
+      ),
+      {
+        target: {
+          value: "GitLab commit review telemetry and SEC-5519 ticket logs.",
+        },
+      },
+    );
+    fireEvent.change(
+      screen.getByPlaceholderText(
+        /Explain the sequence from configuration and policy setup to token issuance/i,
+      ),
+      {
+        target: {
+          value:
+            "Config v17 deployment allowed svc-exportbridge to inherit overprivileged read access via STS token at 09:32.",
+        },
+      },
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /submit investigation report/i }),
+    );
+
+    await waitFor(() => {
+      expect(submitMock).toHaveBeenCalledTimes(1);
+    });
+
+    expect(submitMock.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          stageId: 2,
+        }),
+      }),
+    );
+
+    expect(await screen.findByText(/Sign in to record this verified score/i)).toBeInTheDocument();
+    expect(screen.queryByText(/PERSISTED & SYNCED TO LEADERBOARD/i)).not.toBeInTheDocument();
+    expect(onProgressUpdate).toHaveBeenCalledWith([2]);
   });
 });
