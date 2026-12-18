@@ -88,8 +88,8 @@ export interface WitnessInvestigationProps {
 
 export function WitnessInvestigation({
   done,
-  onComplete,
   authToken,
+  onComplete,
   onProgressUpdate,
   onLeaderboardUpdate,
 }: WitnessInvestigationProps) {
@@ -141,6 +141,7 @@ export function WitnessInvestigation({
   const [followupRationale, setFollowupRationale] = useState<string>("");
   const [selectedInquiry, setSelectedInquiry] = useState<string>("");
   const [submitted, setSubmitted] = useState<boolean>(false);
+  const [submissionMessage, setSubmissionMessage] = useState("");
 
   // Active witness
   const selectedWitness =
@@ -190,6 +191,37 @@ export function WitnessInvestigation({
     followupStatementId !== "" &&
     followupRationale.trim().length >= 25 &&
     selectedInquiry !== "";
+
+  const submitConference = async () => {
+    if (!isConferenceReady) return;
+    setSubmitted(false);
+    setSubmissionMessage("");
+    try {
+      const result = await submitStageServerFn({
+        data: {
+          stageId: 4,
+          authToken,
+          payload: {
+            claimEvaluations,
+            accountPreference: selectedAccount,
+            conferenceUnresolvedId: selectedUnresolved,
+            conferenceExplainedId: selectedExplained,
+            conferenceNextInquiryId: selectedInquiry,
+          },
+        },
+      });
+      setSubmissionMessage(
+        !result.success
+          ? result.remarks
+          : result.persistedToSupabase
+            ? `Verified and saved (${result.score}/100).`
+            : `Verified (${result.score}/100). Sign in and configure Supabase to save progress.`,
+      );
+      setSubmitted(result.success && result.passed);
+    } catch {
+      setSubmissionMessage("Server verification failed. Please retry your submission.");
+    }
+  };
 
   // Scoring engine (100 points total)
   const evaluation = useMemo(() => {
@@ -1309,6 +1341,11 @@ export function WitnessInvestigation({
                 </span>
               )}
             </div>
+            {submissionMessage && (
+              <div className="mt-3 font-mono text-xs text-muted-foreground" role="status">
+                {submissionMessage}
+              </div>
+            )}
           </div>
 
           {/* Navigation Controls */}

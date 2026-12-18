@@ -50,8 +50,8 @@ const OPTIMAL_FINDING =
 
 export function AccessInvestigation({
   done,
-  onComplete,
   authToken,
+  onComplete,
   onProgressUpdate,
   onLeaderboardUpdate,
 }: {
@@ -156,11 +156,15 @@ export function AccessInvestigation({
   };
 
   const evaluation = useMemo(() => {
-    const submittedIds = evidenceIds
-      .toUpperCase()
-      .split(/[\s,;]+/)
-      .map((item) => item.trim())
-      .filter(Boolean);
+    const submittedIds = [
+      ...new Set(
+        evidenceIds
+          .toUpperCase()
+          .split(/[\s,;]+/)
+          .map((item) => item.trim())
+          .filter(Boolean),
+      ),
+    ];
 
     const keySupportedIds = [
       "IAM-POL-201",

@@ -9,13 +9,12 @@ import {
   type Stage2Payload,
   type Stage3Payload,
   type Stage4Payload,
+  type SerializableValue,
 } from "./stage-validators";
 import { getSupabaseAdminClient, isServerSupabaseReady } from "./supabase-server";
 import type { IncidentResponseState } from "../lib/stage5-response";
-import {
-  PERSISTENCE_MESSAGES,
-  type PersistenceStatus,
-} from "../lib/persistence-status";
+import { PERSISTENCE_MESSAGES, type PersistenceStatus } from "../lib/persistence-status";
+import { getCompletedStagePrefix, normalizeStageScores, type StageId } from "../lib/stage-progress";
 
 export type SubmitStageInput = {
   stageId: number;
@@ -29,7 +28,7 @@ export type SubmitStageResponse = {
   score: number;
   passed: boolean;
   remarks: string;
-  breakdown: Record<string, unknown>;
+  breakdown: Record<string, SerializableValue>;
   persistedToSupabase: boolean;
   persistenceStatus: PersistenceStatus;
   persistenceMessage: string;
@@ -67,6 +66,7 @@ export async function executeStageSubmission(data: SubmitStageInput): Promise<Su
   let totalScore = result.score;
   let completedStages = result.passed ? [stageId] : [];
   let caseConcluded = false;
+  let submissionError: string | undefined;
 
   const admin = getSupabaseAdminClient();
 
@@ -87,11 +87,23 @@ export async function executeStageSubmission(data: SubmitStageInput): Promise<Su
 
       if (authError || !user) {
         persistenceStatus = "auth_failed";
-        console.error(
-          "Supabase auth verification failed for submission:",
-          authError?.message || "User not found for token",
-        );
+        submissionError = "Your session could not be verified. Please sign in again.";
       } else {
+        const { data: progress, error: progressError } = await admin
+          .from("user_progress")
+          .select("completed_stages, stage_scores, total_score, case_concluded")
+          .eq("user_id", user.id)
+          .maybeSingle();
+        if (progressError) throw progressError;
+
+        const existingCompleted = getCompletedStagePrefix(
+          (progress?.completed_stages as number[]) || [],
+        );
+        const nextStage = existingCompleted.length + 1;
+        if (stageId > nextStage) {
+          throw new Error(`Complete stage ${nextStage} before submitting this stage.`);
+        }
+
         const { error: insertError } = await admin.from("stage_submissions").insert({
           user_id: user.id,
           stage_id: stageId,
@@ -100,77 +112,39 @@ export async function executeStageSubmission(data: SubmitStageInput): Promise<Su
           breakdown: result.breakdown,
           completion_status: result.passed,
         });
+        if (insertError) throw insertError;
 
-        if (insertError) {
-          console.error("Failed to insert stage_submission:", insertError);
-          throw insertError;
-        }
+        const existingScores = normalizeStageScores(
+          progress?.stage_scores as Record<string, unknown> | null,
+          existingCompleted,
+          Number(progress?.total_score) || 0,
+        );
+        const prevScore = existingScores[String(stageId)] || 0;
+        const updatedStageScore = Math.max(prevScore, result.score);
+        const updatedScores = { ...existingScores, [String(stageId)]: updatedStageScore };
 
-        const { data: progress, error: progressFetchError } = await admin
-          .from("user_progress")
-          .select("completed_stages, stage_scores, total_score, case_concluded")
-          .eq("user_id", user.id)
-          .maybeSingle();
+        const updatedCompleted = result.passed
+          ? getCompletedStagePrefix([...existingCompleted, stageId as StageId])
+          : existingCompleted;
 
-        if (progressFetchError) {
-          console.error("Failed to query user_progress:", progressFetchError);
-        }
-
-        const existingCompleted = (progress?.completed_stages as number[]) || [];
-        const existingScores = (progress?.stage_scores as Record<string, number>) || {};
-
-        // Recalculate accurately by also querying all saved stage submissions for this participant
-        const { data: allSubmissions, error: subHistoryError } = await admin
-          .from("stage_submissions")
-          .select("stage_id, score, completion_status")
-          .eq("user_id", user.id);
-
-        if (subHistoryError) {
-          console.warn("Notice: could not query stage_submissions history:", subHistoryError.message);
-        }
-
-        const scoresMap: Record<string, number> = { ...existingScores };
-        const completedSet = new Set<number>(existingCompleted);
-        if (result.passed) {
-          completedSet.add(stageId);
-        }
-
-        if (allSubmissions && allSubmissions.length > 0) {
-          for (const sub of allSubmissions) {
-            const sid = String(sub.stage_id);
-            const sc = typeof sub.score === "number" ? sub.score : 0;
-            scoresMap[sid] = Math.max(scoresMap[sid] || 0, sc);
-            if (sub.completion_status) {
-              completedSet.add(sub.stage_id);
-            }
-          }
-        }
-        // Current stage score
-        scoresMap[String(stageId)] = Math.max(scoresMap[String(stageId)] || 0, result.score);
-
-        const updatedCompleted = Array.from(completedSet).sort((a, b) => a - b);
-        const updatedTotal = Object.values(scoresMap).reduce((acc, s) => acc + s, 0);
+        const updatedTotal = Object.values(updatedScores).reduce((acc, s) => acc + s, 0);
         const isCaseConcluded = updatedCompleted.length >= 5;
 
-        const { error: upsertError } = await admin
+        const { error: saveProgressError } = await admin
           .from("user_progress")
           .upsert(
             {
               user_id: user.id,
               completed_stages: updatedCompleted,
-              current_stage: Math.min(5, Math.max(...updatedCompleted, 0) + 1),
-              stage_scores: scoresMap,
+              current_stage: Math.min(5, updatedCompleted.length + 1),
+              stage_scores: updatedScores,
               total_score: updatedTotal,
               case_concluded: isCaseConcluded,
               last_activity_at: new Date().toISOString(),
             },
             { onConflict: "user_id" },
           );
-
-        if (upsertError) {
-          console.error("Failed to upsert user_progress:", upsertError);
-          throw upsertError;
-        }
+        if (saveProgressError) throw saveProgressError;
 
         persistedToSupabase = true;
         persistenceStatus = "saved";
@@ -182,6 +156,7 @@ export async function executeStageSubmission(data: SubmitStageInput): Promise<Su
       console.error("Failed to persist submission to Supabase:", err);
       persistedToSupabase = false;
       persistenceStatus = "save_failed";
+      submissionError = err instanceof Error ? err.message : "Failed to save submission.";
     }
   }
 
@@ -190,7 +165,7 @@ export async function executeStageSubmission(data: SubmitStageInput): Promise<Su
     stageId,
     score: result.score,
     passed: result.passed,
-    remarks: result.remarks,
+    remarks: submissionError || result.remarks,
     breakdown: result.breakdown,
     persistedToSupabase,
     persistenceStatus,
@@ -217,7 +192,6 @@ export async function fetchLeaderboard() {
       return { connected: true, entries: data || [], message: "Live leaderboard synchronized." };
     }
 
-    // Resilient fallback query if the database view has not been applied yet
     const { data: progressList, error: progressError } = await admin
       .from("user_progress")
       .select("user_id, total_score, completed_stages, case_concluded, last_activity_at")
@@ -225,11 +199,18 @@ export async function fetchLeaderboard() {
       .limit(50);
 
     if (progressError || !progressList) {
-      return { connected: false, entries: [], message: error?.message || progressError?.message || "Error fetching leaderboard." };
+      return {
+        connected: false,
+        entries: [],
+        message: error?.message || progressError?.message || "Error fetching leaderboard.",
+      };
     }
 
     const userIds = progressList.map((p) => p.user_id);
-    const { data: profiles } = await admin.from("profiles").select("id, username, role").in("id", userIds);
+    const { data: profiles } = await admin
+      .from("profiles")
+      .select("id, username, role")
+      .in("id", userIds);
     const profileMap = new Map((profiles || []).map((p) => [p.id, p]));
 
     const entries = progressList

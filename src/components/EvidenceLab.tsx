@@ -115,6 +115,7 @@ export function EvidenceLab({
   const [alternativeTheory, setAlternativeTheory] = useState<string>("");
   const [selectedNextStepId, setSelectedNextStepId] = useState<string>("");
   const [submitted, setSubmitted] = useState<boolean>(false);
+  const [submissionMessage, setSubmissionMessage] = useState("");
 
   // Active selected artifact in Phase A
   const selectedArtifact =
@@ -290,6 +291,48 @@ export function EvidenceLab({
     setComparisonsLedger((prev) => [newRecord, ...prev]);
     setComparisonNotes("");
     setComparisonVerdict("");
+  };
+
+  const submitFindings = async () => {
+    if (!isPhaseDComplete) return;
+    setSubmitted(false);
+    setSubmissionMessage("");
+    try {
+      const result = await submitStageServerFn({
+        data: {
+          stageId: 3,
+          authToken,
+          payload: {
+            classifications,
+            comparisonsLedger: comparisonsLedger.map((comparison) => ({
+              artifactA: comparison.slotAId,
+              artifactB: comparison.slotBId,
+              relation:
+                comparison.verdict === "different" ? "altered_metadata" : comparison.verdict,
+            })),
+            claimAssessments: Object.fromEntries(
+              Object.entries(claimAssessments)
+                .filter(([, assessment]) => assessment.status !== "")
+                .map(([id, assessment]) => [id, assessment]),
+            ),
+            selectedFindingId,
+            selectedLimitationId,
+            selectedNextStepId,
+            alternativeTheory,
+          },
+        },
+      });
+      setSubmissionMessage(
+        !result.success
+          ? result.remarks
+          : result.persistedToSupabase
+            ? `Verified and saved (${result.score}/100).`
+            : `Verified (${result.score}/100). Sign in and configure Supabase to save progress.`,
+      );
+      setSubmitted(result.success && result.passed);
+    } catch {
+      setSubmissionMessage("Server verification failed. Please retry your submission.");
+    }
   };
 
   const loadPresetPair = (idA: string, idB: string) => {
@@ -1617,6 +1660,11 @@ export function EvidenceLab({
                 </span>
               )}
             </div>
+            {submissionMessage && (
+              <div className="mt-3 font-mono text-xs text-muted-foreground" role="status">
+                {submissionMessage}
+              </div>
+            )}
           </div>
 
           {/* Navigation Controls */}

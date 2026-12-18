@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useEffect, useMemo, useState, useCallback, type ComponentType } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState, useCallback, type ComponentType } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AccessInvestigation } from "../components/AccessInvestigation";
 import { EvidenceLab } from "../components/EvidenceLab";
@@ -13,6 +13,7 @@ import {
 import { AuthModal } from "../components/AuthModal";
 import { getSupabaseClient } from "../lib/supabase-client";
 import { submitStageServerFn } from "../api/submissions";
+import { getCompletedStagePrefix } from "../lib/stage-progress";
 import { LOCAL_UNSAVED_MESSAGE } from "../lib/persistence-status";
 import {
   LayoutDashboard,
@@ -39,7 +40,12 @@ import {
   ClipboardList,
   Trophy,
   User as UserIcon,
+  ShieldCheck,
 } from "lucide-react";
+
+const AdminPortal = lazy(() =>
+  import("../components/AdminPortal").then((module) => ({ default: module.AdminPortal })),
+);
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -305,9 +311,9 @@ function Dashboard() {
   const [view, setView] = useState<View>("overview");
   const [user, setUser] = useState<{
     id: string;
-    email?: string;
-    username?: string;
-    role?: string;
+    email?: string | undefined;
+    username?: string | undefined;
+    role?: string | undefined;
   } | null>(null);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authToken, setAuthToken] = useState<string | undefined>(undefined);
@@ -316,64 +322,60 @@ function Dashboard() {
     const supabase = getSupabaseClient();
     if (!supabase) return;
 
-    const loadUserData = async (currentSession: {
-      access_token: string;
-      user: { id: string; email?: string; user_metadata?: Record<string, any> };
-    } | null) => {
-      if (!currentSession?.user) {
-        setUser(null);
-        setAuthToken(undefined);
-        setCompleted(0);
-        return;
-      }
-
-      setAuthToken(currentSession.access_token);
-
-      try {
-        const { data: profile } = await supabase
-          .from("profiles")
-          .select("username, role")
-          .eq("id", currentSession.user.id)
-          .maybeSingle();
-
-        setUser({
-          id: currentSession.user.id,
-          email: currentSession.user.email,
-          username: profile?.username || currentSession.user.user_metadata?.username,
-          role: profile?.role || "participant",
-        });
-
-        const { data: progressData } = await supabase
-          .from("user_progress")
-          .select("completed_stages")
-          .eq("user_id", currentSession.user.id)
-          .maybeSingle();
-
-        if (progressData?.completed_stages && Array.isArray(progressData.completed_stages)) {
-          setCompleted(Math.max(0, ...progressData.completed_stages));
-        }
-      } catch (err) {
-        console.warn("User data loading note:", err);
-      }
-    };
-
-    const initAuth = async () => {
+    const refreshSession = async () => {
       try {
         const {
           data: { session },
         } = await supabase.auth.getSession();
-        await loadUserData(session);
+        if (session?.user) {
+          setAuthToken(session.access_token);
+          const { data: profile } = await supabase
+            .from("profiles")
+            .select("username, role")
+            .eq("id", session.user.id)
+            .maybeSingle();
+
+          setUser({
+            id: session.user.id,
+            email: session.user.email,
+            username: profile?.username || session.user.user_metadata?.["username"],
+            role: profile?.role || "participant",
+          });
+
+          const { data: progressData } = await supabase
+            .from("user_progress")
+            .select("completed_stages")
+            .eq("user_id", session.user.id)
+            .maybeSingle();
+
+          if (progressData?.completed_stages && Array.isArray(progressData.completed_stages)) {
+            setCompleted(getCompletedStagePrefix(progressData.completed_stages).length);
+          }
+        } else {
+          setUser(null);
+          setAuthToken(undefined);
+          setCompleted(0);
+          setView("overview");
+        }
       } catch (err) {
         console.warn("Auth initialization note:", err);
       }
     };
 
-    initAuth();
+    void refreshSession();
 
-    const { data: authSubscription } = supabase.auth.onAuthStateChange(async (event, session) => {
-      await loadUserData(session);
-      if (session?.user && event === "PASSWORD_RECOVERY") {
-        setShowAuthModal(true);
+    const { data: authSubscription } = supabase.auth.onAuthStateChange((event, session) => {
+      if (session?.user) {
+        // Supabase advises deferring auth calls until after the auth callback returns.
+        setTimeout(() => void refreshSession(), 0);
+        if (event === "PASSWORD_RECOVERY") {
+          setShowAuthModal(true);
+        }
+      } else {
+        setUser(null);
+        setAuthToken(undefined);
+        setCompleted(0);
+        setView("overview");
       }
     });
 
@@ -407,6 +409,9 @@ function Dashboard() {
       locked: !unlocked(stage.id),
     })),
     { key: "leaderboard", label: "Leaderboard", icon: Trophy, locked: false },
+    ...(user?.role === "admin"
+      ? [{ key: "admin", label: "Admin Responses", icon: ShieldCheck, locked: false }]
+      : []),
   ];
 
   let queryClient: ReturnType<typeof useQueryClient> | null = null;
@@ -497,6 +502,16 @@ function Dashboard() {
               </button>
               <LeaderboardView />
             </div>
+          ) : view === "admin" && user?.role === "admin" ? (
+            <Suspense
+              fallback={
+                <div className="p-8 text-center font-mono text-xs text-muted-foreground">
+                  Opening administrator response review…
+                </div>
+              }
+            >
+              <AdminPortal authToken={authToken} />
+            </Suspense>
           ) : activeStage ? (
             <StageView
               stage={activeStage}
@@ -543,20 +558,55 @@ function Dashboard() {
           onAuthChange={() => {
             const supabase = getSupabaseClient();
             if (!supabase) return;
-            supabase.auth.getSession().then(({ data: { session } }) => {
-              if (session?.user) {
-                setAuthToken(session.access_token);
-                setUser({
-                  id: session.user.id,
-                  email: session.user.email,
-                  username: session.user.user_metadata?.username,
-                  role: "participant",
-                });
-              } else {
+            void supabase.auth.getSession().then(({ data: { session } }) => {
+              if (!session) {
                 setUser(null);
                 setAuthToken(undefined);
+                setCompleted(0);
+                setView("overview");
+                return;
               }
-              handleLeaderboardUpdate();
+              setAuthToken(session.access_token);
+              setUser({
+                id: session.user.id,
+                email: session.user.email,
+                username: session.user.user_metadata?.["username"],
+                role: "participant",
+              });
+              return supabase
+                .from("profiles")
+                .select("username, role")
+                .eq("id", session.user.id)
+                .maybeSingle()
+                .then(({ data: profile }) => {
+                  setUser((current) =>
+                    current?.id === session.user.id
+                      ? {
+                          ...current,
+                          username: profile?.username || session.user.user_metadata?.["username"],
+                          role: profile?.role || "participant",
+                        }
+                      : current,
+                  );
+                })
+                .then(() =>
+                  supabase
+                    .from("user_progress")
+                    .select("completed_stages")
+                    .eq("user_id", session.user.id)
+                    .maybeSingle(),
+                )
+                .then(({ data: progressData }) => {
+                  if (
+                    progressData?.completed_stages &&
+                    Array.isArray(progressData.completed_stages)
+                  ) {
+                    setCompleted(getCompletedStagePrefix(progressData.completed_stages).length);
+                  } else {
+                    setCompleted(0);
+                  }
+                })
+                .finally(handleLeaderboardUpdate);
             });
           }}
           onClose={() => setShowAuthModal(false)}
@@ -704,7 +754,7 @@ function StageView({
 }: {
   stage: Stage;
   done: boolean;
-  authToken?: string;
+  authToken?: string | undefined;
   onBack: () => void;
   onComplete: () => void;
   onProgressUpdate?: (completedStages: number[]) => void;
@@ -759,6 +809,30 @@ function StageView({
           onProgressUpdate={onProgressUpdate}
           onLeaderboardUpdate={onLeaderboardUpdate}
         />
+      ) : stage.id === 3 ? (
+        <EvidenceLab
+          done={done}
+          authToken={authToken}
+          onComplete={onComplete}
+          onProgressUpdate={onProgressUpdate}
+          onLeaderboardUpdate={onLeaderboardUpdate}
+        />
+      ) : stage.id === 4 ? (
+        <WitnessInvestigation
+          done={done}
+          authToken={authToken}
+          onComplete={onComplete}
+          onProgressUpdate={onProgressUpdate}
+          onLeaderboardUpdate={onLeaderboardUpdate}
+        />
+      ) : stage.id === 5 ? (
+        <IncidentResponse
+          done={done}
+          authToken={authToken}
+          onComplete={onComplete}
+          onProgressUpdate={onProgressUpdate}
+          onLeaderboardUpdate={onLeaderboardUpdate}
+        />
       ) : (
         <Panel
           title={`Stage ${String(stage.id).padStart(2, "0")} - ${stage.title}`}
@@ -782,7 +856,7 @@ function NetworkInvestigation({
   onLeaderboardUpdate,
 }: {
   done: boolean;
-  authToken?: string;
+  authToken?: string | undefined;
   onComplete: () => void;
   onProgressUpdate?: (completedStages: number[]) => void;
   onLeaderboardUpdate?: () => void;
@@ -802,6 +876,7 @@ function NetworkInvestigation({
   const [submitting, setSubmitting] = useState(false);
   const [serverScore, setServerScore] = useState<number | null>(null);
   const [serverPassed, setServerPassed] = useState(false);
+  const [serverRejected, setServerRejected] = useState(false);
   const [serverRemarks, setServerRemarks] = useState("");
   const [syncedToSupabase, setSyncedToSupabase] = useState(false);
   const [persistenceMessage, setPersistenceMessage] = useState("");
@@ -865,6 +940,7 @@ function NetworkInvestigation({
     setSubmitted(false);
     setServerScore(null);
     setServerPassed(false);
+    setServerRejected(false);
     setServerRemarks("");
     setSyncedToSupabase(false);
     setPersistenceMessage("");
@@ -890,7 +966,8 @@ function NetworkInvestigation({
         },
       });
       setServerScore(res.score);
-      setServerPassed(res.passed);
+      setServerPassed(res.success && res.passed);
+      setServerRejected(!res.success);
       setServerRemarks(res.remarks);
       setSyncedToSupabase(res.persistedToSupabase);
       setPersistenceMessage(res.persistenceMessage);
@@ -1354,7 +1431,7 @@ function NetworkInvestigation({
         </div>
       </Panel>
 
-      {!done && submitted && (serverPassed || (serverScore ?? score) >= 50) && (
+      {!done && submitted && !serverRejected && (serverPassed || (serverScore ?? score) >= 50) && (
         <div className="flex justify-end">
           <button
             onClick={onComplete}

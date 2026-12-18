@@ -33,6 +33,34 @@ CREATE TABLE IF NOT EXISTS public.profiles (
 
 ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
 
+-- SECURITY DEFINER avoids recursively applying profiles RLS while checking admin access.
+CREATE OR REPLACE FUNCTION public.is_admin()
+RETURNS BOOLEAN
+LANGUAGE SQL
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.profiles p
+    WHERE p.id = (SELECT auth.uid()) AND p.role = 'admin'
+  );
+$$;
+REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.current_profile_role()
+RETURNS TEXT
+LANGUAGE SQL
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT p.role FROM public.profiles p WHERE p.id = (SELECT auth.uid());
+$$;
+REVOKE ALL ON FUNCTION public.current_profile_role() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.current_profile_role() TO authenticated;
+
 -- Profiles RLS:
 -- Participants may only view their OWN profile. Admins may view any profile.
 -- Public/anonymous access to the profiles table is strictly denied.
@@ -43,10 +71,7 @@ CREATE POLICY "Users can view own profile"
   TO authenticated
   USING (
     auth.uid() = id
-    OR EXISTS (
-      SELECT 1 FROM public.profiles
-      WHERE profiles.id = auth.uid() AND profiles.role = 'admin'
-    )
+    OR public.is_admin()
   );
 
 -- Users can only update their own username. Role modifications are strictly rejected.
@@ -57,7 +82,7 @@ CREATE POLICY "Users can update own username only"
   USING (auth.uid() = id)
   WITH CHECK (
     auth.uid() = id
-    AND role = (SELECT p.role FROM public.profiles p WHERE p.id = auth.uid())
+    AND role = public.current_profile_role()
   );
 
 -- Direct client inserts into profiles are disallowed; handled exclusively via auth trigger or secret role.
@@ -70,7 +95,7 @@ CREATE POLICY "Deny direct profile insertion"
 DROP POLICY IF EXISTS "Deny direct profile deletion" ON public.profiles;
 CREATE POLICY "Deny direct profile deletion"
   ON public.profiles FOR DELETE
-  WITH CHECK (false);
+  USING (false);
 
 -- ----------------------------------------------------------------------------
 -- 2. USER PROGRESS TABLE
@@ -85,6 +110,15 @@ CREATE TABLE IF NOT EXISTS public.user_progress (
   last_activity_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );
 
+-- CREATE TABLE IF NOT EXISTS does not add columns to tables from older deployments.
+ALTER TABLE public.user_progress
+  ADD COLUMN IF NOT EXISTS completed_stages INTEGER[] NOT NULL DEFAULT '{}',
+  ADD COLUMN IF NOT EXISTS current_stage INTEGER NOT NULL DEFAULT 1,
+  ADD COLUMN IF NOT EXISTS stage_scores JSONB NOT NULL DEFAULT '{}'::jsonb,
+  ADD COLUMN IF NOT EXISTS total_score INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS case_concluded BOOLEAN NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now());
+
 ALTER TABLE public.user_progress ENABLE ROW LEVEL SECURITY;
 
 -- Progress RLS:
@@ -95,10 +129,7 @@ CREATE POLICY "Users can view own progress"
   TO authenticated
   USING (
     auth.uid() = user_id
-    OR EXISTS (
-      SELECT 1 FROM public.profiles
-      WHERE profiles.id = auth.uid() AND profiles.role = 'admin'
-    )
+    OR public.is_admin()
   );
 
 -- Direct client modifications to scores or stage completion are strictly DENIED.
@@ -116,7 +147,7 @@ CREATE POLICY "Deny direct client progress update"
 DROP POLICY IF EXISTS "Deny direct client progress deletion" ON public.user_progress;
 CREATE POLICY "Deny direct client progress deletion"
   ON public.user_progress FOR DELETE
-  WITH CHECK (false);
+  USING (false);
 
 -- ----------------------------------------------------------------------------
 -- 3. STAGE SUBMISSIONS TABLE (Authoritative Audit Log of Evaluated Attempts)
@@ -133,6 +164,7 @@ CREATE TABLE IF NOT EXISTS public.stage_submissions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_submissions_user_stage ON public.stage_submissions(user_id, stage_id);
+CREATE INDEX IF NOT EXISTS idx_submissions_submitted_at ON public.stage_submissions(submitted_at DESC);
 
 ALTER TABLE public.stage_submissions ENABLE ROW LEVEL SECURITY;
 
@@ -144,10 +176,7 @@ CREATE POLICY "Users can view own submissions"
   TO authenticated
   USING (
     auth.uid() = user_id
-    OR EXISTS (
-      SELECT 1 FROM public.profiles
-      WHERE profiles.id = auth.uid() AND profiles.role = 'admin'
-    )
+    OR public.is_admin()
   );
 
 -- Direct client inserts/updates/deletions are completely DENIED.
@@ -165,7 +194,7 @@ CREATE POLICY "Deny direct client submission update"
 DROP POLICY IF EXISTS "Deny direct client submission deletion" ON public.stage_submissions;
 CREATE POLICY "Deny direct client submission deletion"
   ON public.stage_submissions FOR DELETE
-  WITH CHECK (false);
+  USING (false);
 
 -- ----------------------------------------------------------------------------
 -- 4. PRIVACY-HARDENED LEADERBOARD VIEW
@@ -179,11 +208,24 @@ CREATE POLICY "Deny direct client submission deletion"
 -- Never exposes internal user UUIDs, emails, roles, or raw submission payloads.
 -- DROP VIEW CASCADE guarantees safe re-runs when altering column structure.
 DROP VIEW IF EXISTS public.leaderboard_view CASCADE;
+CREATE OR REPLACE FUNCTION public.completed_stage_prefix(stage_ids INTEGER[])
+RETURNS INTEGER
+LANGUAGE SQL
+IMMUTABLE
+AS $$
+  SELECT COALESCE(
+    (SELECT MIN(candidate.stage_id) - 1
+     FROM generate_series(1, 5) AS candidate(stage_id)
+     WHERE NOT (candidate.stage_id = ANY(COALESCE(stage_ids, '{}'::INTEGER[])))),
+    5
+  );
+$$;
+
 CREATE VIEW public.leaderboard_view AS
 SELECT
   p.username,
   COALESCE(up.total_score, 0) AS total_score,
-  COALESCE(cardinality(up.completed_stages), 0) AS stages_completed,
+  COALESCE(public.completed_stage_prefix(up.completed_stages), 0) AS stages_completed,
   COALESCE(up.case_concluded, false) AS case_concluded,
   up.last_activity_at
 FROM public.profiles p
@@ -249,8 +291,7 @@ BEGIN
   -- 3. Legacy JWT claim role is service_role
   -- 4. Modern auth.jwt() claim role is service_role
   is_privileged := (
-    current_user IN ('service_role', 'postgres', 'supabase_admin')
-    OR session_user IN ('service_role', 'postgres', 'supabase_admin')
+    session_user IN ('service_role', 'postgres', 'supabase_admin')
     OR COALESCE(current_setting('request.jwt.claim.role', true), '') = 'service_role'
     OR COALESCE(auth.jwt()->>'role', '') = 'service_role'
   );

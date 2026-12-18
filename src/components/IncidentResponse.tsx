@@ -64,9 +64,9 @@ export interface IncidentResponseProps {
 
 export function IncidentResponse({
   done,
+  authToken,
   onComplete,
   initialPhase = 1,
-  authToken,
   onProgressUpdate,
   onLeaderboardUpdate,
 }: IncidentResponseProps) {
@@ -1334,7 +1334,7 @@ export function IncidentResponse({
       {/* ========================================================= */}
       {/* COMPLETION SCREEN: SCORE BREAKDOWN & CASE RESOLUTION */}
       {/* ========================================================= */}
-      {(currentPhase === "completion" || currentPhase === 5) && (
+      {currentPhase === "completion" && (
         <div className="space-y-6">
           {/* Completion Victory / Conclusion Banner */}
           <div className="relative overflow-hidden border border-emerald-500/40 bg-card p-6 md:p-8">
